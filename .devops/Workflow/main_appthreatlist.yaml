@@ -1,0 +1,250 @@
+# azure-pipelines.yml
+# Build & Deploy Python Azure Functions (appWebtest) on Azure DevOps
+# Deploys unzipped folder; writes MD5 files back to Azure Repos.
+
+trigger:
+  branches:
+    include:
+      - main
+pr:
+  branches:
+    include:
+      - '*'
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  FUNCTIONAPP_NAME: 'appWebtest'
+  RESOURCE_GROUP: ''                    # e.g. rg-functions-prod
+  PYTHON_VERSION: '3.12'
+  AZURE_FUNCTIONAPP_PACKAGE_PATH: '.'
+  AZURE_SERVICE_CONNECTION: ''          # Azure RM service connection name
+
+stages:
+- stage: Build
+  displayName: Build
+  jobs:
+  - job: Build
+    steps:
+      - checkout: self
+        persistCredentials: true        # enable System.AccessToken for push
+
+      - task: UsePythonVersion@0
+        inputs:
+          versionSpec: '$(PYTHON_VERSION)'
+
+      - script: |
+          python -m venv venv
+          source venv/bin/activate
+          pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+        displayName: Install dependencies
+
+      - script: |
+          mkdir -p textfiles
+          python3 - <<'EOF'
+          import os, hashlib
+          text_dir = "textfiles"
+          os.makedirs(text_dir, exist_ok=True)
+          for filename in os.listdir(text_dir):
+              if filename.endswith("-md5.html"):
+                  continue
+              if not (filename.endswith(".txt") or filename.endswith(".html")):
+                  continue
+              src = os.path.join(text_dir, filename)
+              if not os.path.isfile(src):
+                  continue
+              with open(src, "rb") as f:
+                  md5_hash = hashlib.md5(f.read()).hexdigest()
+              base, _ = os.path.splitext(filename)
+              with open(os.path.join(text_dir, f"{base}-md5.html"), "w", encoding="utf-8") as out:
+                  out.write(md5_hash)
+          print("MD5 files regenerated and replaced.")
+          EOF
+        displayName: Generate MD5 HTML hash files
+
+      - script: |
+          zip -r release.zip . -x "venv/*" ".git/*"
+          ls -la release.zip
+        displayName: Zip artifact (transport only)
+
+      - task: PublishBuildArtifacts@1
+        inputs:
+          pathToPublish: 'release.zip'
+          artifactName: 'python-app'
+          publishLocation: 'Container'
+        displayName: Publish artifact
+
+      - script: |
+          ls -la textfiles || true
+        displayName: List generated MD5 files
+
+      # Commit regenerated MD5 files back to Azure Repos
+      - script: |
+          set -e
+          git config user.name "ado-bot"
+          git config user.email "ado-bot@users.noreply.github.com"
+          git add textfiles/*-md5.html || true
+          if git diff --cached --quiet; then
+            echo "No MD5 changes to commit."
+            exit 0
+          fi
+          git commit -m "Regenerate MD5 hash files after deployment"
+
+          # Use OAuth token for push to current branch
+          BRANCH_REF="$(Build.SourceBranch)"   # e.g. refs/heads/main
+          git -c http.extraheader="AUTHORIZATION: bearer $(System.AccessToken)" \
+              push origin HEAD:"$BRANCH_REF"
+        env:
+          System_AccessToken: $(System.AccessToken)
+        displayName: Commit regenerated MD5 files to Azure Repos
+        condition: succeededOrFailed()
+
+- stage: Deploy
+  displayName: Deploy
+  dependsOn: Build
+  jobs:
+  - job: Deploy
+    timeoutInMinutes: 60
+    steps:
+      - task: DownloadPipelineArtifact@2
+        inputs:
+          artifact: 'python-app'
+          path: '$(Pipeline.Workspace)/python-app'
+        displayName: Download artifact
+
+      - script: |
+          set -e
+          cd "$(Pipeline.Workspace)/python-app"
+          echo "Listing downloaded files..."
+          ls -la
+          if [ -f release.zip ]; then
+            echo "Unzipping release.zip"
+            mkdir -p src
+            unzip -o release.zip -d src
+          else
+            echo "No release.zip found, skipping unzip."
+          fi
+        displayName: Unzip artifact to src/
+
+      - task: AzureCLI@2
+        displayName: Enforce allowlist + add temp agent IP
+        inputs:
+          azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+          scriptType: bash
+          scriptLocation: inlineScript
+          inlineScript: |
+            set -e
+            FILE="accessWhitelist.txt"
+            RG="$(RESOURCE_GROUP)"
+            APP="$(FUNCTIONAPP_NAME)"
+
+            # Bring in file if it exists in sources
+            if [ -f "$(Build.SourcesDirectory)/$FILE" ]; then
+              cp "$(Build.SourcesDirectory)/$FILE" .
+            fi
+
+            if [ -f "$FILE" ]; then
+              sed -i 's/\r$//' "$FILE"
+
+              get_free_priority() {
+                local prios
+                prios=$(az functionapp config access-restriction show \
+                  --resource-group "$RG" \
+                  --name "$APP" \
+                  --query "ipSecurityRestrictions[].priority" -o tsv)
+                for p in $(seq 500 2000); do
+                  if ! echo "$prios" | grep -qw "$p"; then
+                    echo "$p"; return 0
+                  fi
+                done
+                echo "No free priority in 500–2000." >&2
+                return 1
+              }
+
+              ip_exists() {
+                local ip_check="$1"
+                az functionapp config access-restriction show \
+                  --resource-group "$RG" \
+                  --name "$APP" \
+                  --query "ipSecurityRestrictions[?ipAddress=='${ip_check}/32' || ipAddress=='${ip_check}']" \
+                  -o tsv | grep -q "${ip_check}"
+              }
+
+              while IFS= read -r line || [ -n "$line" ]; do
+                line=$(echo "$line" | tr -d '\r' | xargs)
+                [[ -z "$line" || "$line" =~ ^# ]] && continue
+                ip=$(echo "$line" | awk '{print $1}')
+                desc=$(echo "$line" | cut -d'#' -f2- | xargs)
+                safe_desc=$(echo "$desc" | tr -cd '[:alnum:]-_')
+
+                if ip_exists "$ip"; then
+                  echo "IP ${ip} already allowed. Skipping."
+                  continue
+                fi
+
+                FREE_PRIORITY=$(get_free_priority)
+                echo "Adding IP ${ip} (${desc}) with priority ${FREE_PRIORITY}"
+
+                set +e
+                az functionapp config access-restriction add \
+                  --resource-group "$RG" \
+                  --name "$APP" \
+                  --rule-name "Allow-${safe_desc}" \
+                  --action Allow \
+                  --ip-address "${ip}" \
+                  --priority "${FREE_PRIORITY}" \
+                  --description "${desc}"
+                ADD_STATUS=$?
+                set -e
+                if [ $ADD_STATUS -ne 0 ]; then
+                  echo "Failed to add IP ${ip}, continuing..."
+                fi
+              done < "$FILE"
+            else
+              echo "$FILE not found — skipping allowlist enforcement."
+            fi
+
+            echo "Detecting agent public IP..."
+            AGENT_IP="$(curl -s https://api.ipify.org)"
+            echo "Agent IP: $AGENT_IP"
+            echo "##vso[task.setvariable variable=AGENT_IP]$AGENT_IP"
+
+            echo "Adding temporary SCM-site allow rule..."
+            az functionapp config access-restriction add \
+              --resource-group "$RG" \
+              --name "$APP" \
+              --rule-name "AdoTempAgent" \
+              --scm-site true \
+              --action Allow \
+              --ip-address "$AGENT_IP" \
+              --priority 100
+
+      # Deploy the **folder** instead of the zip
+      - task: AzureFunctionApp@1
+        displayName: Deploy folder to Azure Function
+        inputs:
+          azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+          appType: functionAppLinux
+          appName: '$(FUNCTIONAPP_NAME)'
+          package: '$(Pipeline.Workspace)/python-app/src'   # deploy unzipped folder
+
+      - task: AzureCLI@2
+        displayName: Remove temporary SCM allow rule
+        condition: always()
+        inputs:
+          azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+          scriptType: bash
+          scriptLocation: inlineScript
+          inlineScript: |
+            set -e
+            RG="$(RESOURCE_GROUP)"
+            APP="$(FUNCTIONAPP_NAME)"
+            echo "Removing temporary SCM rule AdoTempAgent"
+            az functionapp config access-restriction remove \
+              --resource-group "$RG" \
+              --name "$APP" \
+              --action Allow \
+              --scm-site true \
+              --rule-name "AdoTempAgent"
